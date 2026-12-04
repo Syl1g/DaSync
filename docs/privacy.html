@@ -42,7 +42,7 @@ nav a{margin-right:16px}
 <p>Программа DaSync для Windows хранит локально, в профиле пользователя: список подключённых устройств с их ключами и правами, журнал событий, историю нагрузки (до 8 дней), заметки и принятые файлы. Всё это остаётся на ноутбуке и никуда не отправляется.</p>
 
 <h2>Безопасность</h2>
-<p>Подключение требует одноразового QR-кода и подтверждения на ноутбуке. Каждый запрос подписан ключом устройства, права устройств настраиваются. При этом <b>сейчас канал связи внутри домашней сети не шифруется</b>: подпись защищает от подделки команд, но не от подслушивания в той же сети. Поэтому не используй DaSync в публичных сетях Wi-Fi.</p>
+<p>Подключение требует одноразового QR-кода и подтверждения на ноутбуке. Права устройств настраиваются. Команды, текст, буфер обмена и картинка экрана передаются в зашифрованном виде (ChaCha20-Poly1305): ключ знают только телефон и ноутбук, поэтому подслушать или подделать их в сети нельзя. <b>Файлы пока передаются без шифрования</b>, включая их названия, поэтому не отправляй и не забирай файлы в публичных сетях Wi-Fi.</p>
 
 <h2>Как удалить данные</h2>
 <ul>
@@ -80,7 +80,7 @@ nav a{margin-right:16px}
 <p>The Windows program stores locally, in your user profile: the list of paired devices with their keys and permissions, an event log, load history (up to 8 days), notes and received files. All of it stays on your laptop.</p>
 
 <h2>Security</h2>
-<p>Pairing requires a single-use QR code and approval on the laptop. Every request is signed with the device key and permissions are configurable. However, <b>traffic inside your home network is currently not encrypted</b>: signatures protect against forged commands but not against eavesdropping on the same network. Do not use DaSync on public Wi-Fi.</p>
+<p>Pairing requires a single-use QR code and approval on the laptop. Permissions are configurable. Commands, typed text, the clipboard and the screen picture are encrypted (ChaCha20-Poly1305) with a key known only to the phone and the laptop, so they cannot be eavesdropped on or forged on the network. <b>File transfers are not encrypted yet</b>, including file names, so do not send or fetch files on public Wi-Fi.</p>
 
 <h2>Deleting data</h2>
 <ul>

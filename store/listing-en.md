@@ -29,8 +29,8 @@ SECURITY
 • The QR code is single-use and valid for two minutes
 • Every new device must be approved on the laptop
 • Per-phone permissions: control, screen, files, power (power is off by default)
-• Every request is signed with a device key
+• Commands, text, clipboard and the screen are encrypted with a key known only to the phone and the laptop
 • No data is sent to the developer or third parties
-Note: traffic on your home network is not encrypted. Do not use DaSync on public Wi-Fi.
+Note: file transfers are not encrypted yet. Do not send or fetch files on public Wi-Fi.
 
 The DaSync app for Windows is required. Phone and laptop must be on the same Wi-Fi network.

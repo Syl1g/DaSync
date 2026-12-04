@@ -10,7 +10,7 @@ a = Analysis(
     binaries=[],
     datas=[],
     hiddenimports=hidden,
-    excludes=[],
+    excludes=["cv2", "numpy"],  # не нужны приложению, но PyInstaller тянет их, если они стоят в системе
     noarchive=False,
 )
 pyz = PYZ(a.pure)

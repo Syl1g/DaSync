@@ -26,6 +26,9 @@ async function kind(p: Promise<unknown>): Promise<string> {
   out('stats', 'cpu' in (await c.call({ a: 'stats' })));
   out('shot', ((await c.call({ a: 'shot' })).img as string).startsWith('data:image/jpeg'));
   out('move(control on)', (await c.call({ a: 'move', dx: 1, dy: 1 })).ok);
+  // чувствительные данные: должны дойти до ноутбука и НЕ быть видны в сети
+  out('text(secret)', (await c.call({ a: 'text', t: 'ПАРОЛЬ-ОТ-БАНКА-2468' })).ok);
+  out('clip_get(secret)', (await c.call({ a: 'clip_get' })).t);
 
   const power = await c.call({ a: 'power', m: 'shutdown' }).catch((e: ApiError) => e);
   out('power(default OFF)', [(power as ApiError).kind, (power as ApiError).detail?.cap]);

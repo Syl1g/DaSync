@@ -5,7 +5,7 @@
 DaSync: ноутбук в кармане. Живёт в трее, управляется с телефона.
 
 Установка (один раз, в PowerShell):
-    pip install pyautogui pyperclip psutil qrcode pillow pystray
+    pip install pyautogui pyperclip psutil qrcode pillow pystray cryptography
 
 Запуск: двойной клик по laptop_hub.pyw
 Значок появится у часов, а двойной клик по нему открывает окно приложения.
@@ -65,10 +65,14 @@ try:
     import pyautogui
     import pyperclip
     import psutil
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 except ImportError:
     alert("Не хватает библиотек для этого Python:\n" + sys.executable + "\n\n"
           "Открой PowerShell и выполни:\n\n"
-          '& "' + sys.executable + '" -m pip install pyautogui pyperclip psutil qrcode pillow pystray')
+          '& "' + sys.executable + '" -m pip install pyautogui pyperclip psutil qrcode pillow pystray cryptography')
     sys.exit(1)
 
 PORT = 8765
@@ -306,6 +310,20 @@ def hmac_hex(key_hex, msg):
 
 def clean_hex(v, n=32):
     return re.sub(r"[^0-9a-f]", "", str(v or "").lower())[:n]
+
+
+KEYS_CACHE = {}
+
+
+def channel_keys(k_hex):
+    """Ключи шифрованного канала: отдельный на каждое направление, из ключа устройства (HKDF-SHA256)."""
+    v = KEYS_CACHE.get(k_hex)
+    if v is None:
+        raw = bytes.fromhex(k_hex)
+        v = tuple(HKDF(algorithm=hashes.SHA256(), length=32, salt=b"dasync-v2", info=i).derive(raw)
+                  for i in (b"c2s", b"s2c"))
+        KEYS_CACHE[k_hex] = v
+    return v
 
 
 def current_pair():
@@ -926,6 +944,84 @@ class H(BaseHTTPRequestHandler):
             last_fail_log[ip] = time.time()
             log(ip, "неудачная попытка входа (" + why + ")" + (" — блокировка на 30 с" if cnt >= 5 else ""), "warn")
 
+    def send_enc(self, code, obj, devid, req_nonce, key):
+        """Ответ шифруется ключом «ноутбук → телефон» и привязан к запросу (AAD)."""
+        nonce = os.urandom(12)
+        aad = f"DS2|s2c|{devid}|{req_nonce}|{code}".encode()
+        ct = ChaCha20Poly1305(key).encrypt(nonce, json.dumps(obj).encode(), aad)
+        return self.send(code, base64.b64encode(nonce + ct), "text/plain")
+
+    def handle_v2(self):
+        """POST /api/v2: тело = base64(nonce(12) + ChaCha20-Poly1305(JSON)); заголовки X-Dev, X-Ts."""
+        ip = self.client_address[0]
+        self.dev, self.caps = None, {}
+        n = int(self.headers.get("Content-Length", 0))
+        if n > 2_000_000:
+            return self.deny(413, "big")
+        raw = self.rfile.read(n)
+        if not private_ip(ip):
+            return self.deny(403, "network")
+        devid = clean_hex(self.headers.get("X-Dev"))
+        if is_blocked(devid, ip):
+            return self.deny(403, "blocked")
+        if time.time() < fails.get(ip, (0, 0))[1]:
+            return self.deny(429, "locked")
+        rec = CFG["paired"].get(devid)
+        ts = (self.headers.get("X-Ts") or "")[:12]
+        try:
+            tsv = int(ts)
+        except ValueError:
+            tsv = 0
+        try:
+            blob = base64.b64decode(raw, validate=True)
+        except Exception:
+            blob = b""
+        if not rec or len(blob) < 28:
+            self.fail(ip, "неизвестное устройство")
+            return self.deny(401, "auth")
+        if abs(time.time() - tsv) > 60:
+            return self.deny(401, "ts")
+        k_c2s, k_s2c = channel_keys(rec["k"])
+        nonce, ct = blob[:12], blob[12:]
+        try:
+            plain = ChaCha20Poly1305(k_c2s).decrypt(nonce, ct, f"DS2|c2s|POST|/api/v2|{devid}|{ts}".encode())
+        except InvalidTag:
+            self.fail(ip, "не прошла проверка шифрования")
+            return self.deny(401, "auth")
+        nhex = nonce.hex()
+        now = time.time()
+        seen = NONCES.setdefault(devid, {})
+        for x in [x for x, t in seen.items() if now - t > 150]:
+            del seen[x]
+        if nhex in seen:
+            self.fail(ip, "повтор запроса")
+            return self.deny(401, "auth")
+        seen[nhex] = now
+        fails.pop(ip, None)
+        rec["last"] = now
+        self.dev = touch_device(devid, ip, self.headers.get("User-Agent", ""))
+        self.caps = rec.get("caps", {})
+
+        def reply(code, obj):
+            return self.send_enc(code, obj, devid, nhex, k_s2c)
+
+        if not APP["on"]:
+            return reply(503, {"error": "paused"})
+        try:
+            req = json.loads(plain)
+        except ValueError:
+            return reply(400, {"error": "bad"})
+        a = req.get("a")
+        cap = ACTION_CAP.get(a)
+        if (cap is None and a not in OPEN_ACTIONS) or (cap and not self.caps.get(cap)):
+            return reply(403, {"error": "denied", "cap": cap or "?", "title": CAP_TITLES.get(cap, "это действие")})
+        note_action(self.dev, describe(req))
+        try:
+            out = handle(req)
+        except Exception as e:
+            return reply(500, {"error": str(e)})
+        return reply(200, out)
+
     def verify(self, method, path, body_hash):
         """Проверка подписи запроса. Возвращает (код, причина); 0 = всё хорошо."""
         ip = self.client_address[0]
@@ -1091,22 +1187,11 @@ class H(BaseHTTPRequestHandler):
                         left -= len(chunk)
                 note_action(self.dev, "загрузил файл " + os.path.basename(dest))
                 return self.send(200, json.dumps({"name": os.path.basename(dest)}))
-            if path != "/api":
-                return self.send(404, "{}")
-            n = int(self.headers.get("Content-Length", 0))
-            if n > 1_000_000:
-                return self.deny(413, "big")
-            raw = self.rfile.read(n)
-            code, why = self.verify("POST", path, hashlib.sha256(raw).hexdigest())
-            if code:
-                return self.deny(code, why)
-            req = json.loads(raw or b"{}")
-            a = req.get("a")
-            cap = ACTION_CAP.get(a)
-            if (cap is None and a not in OPEN_ACTIONS) or (cap and not self.caps.get(cap)):
-                return self.deny(403, "denied", cap=cap or "?", title=CAP_TITLES.get(cap, "это действие"))
-            note_action(self.dev, describe(req))
-            self.send(200, json.dumps(handle(req)))
+            if path == "/api/v2":
+                return self.handle_v2()
+            if path == "/api":  # старые версии без шифрования больше не обслуживаем
+                return self.deny(426, "upgrade")
+            return self.send(404, "{}")
         except Exception as e:
             self.send(500, json.dumps({"error": str(e)}))
 
@@ -1287,6 +1372,7 @@ nav button.on{color:var(--acc);background:transparent}
   <section class="tab" id="t-files">
     <label class="upl">Отправить файлы на ноут<input type="file" id="fup" multiple hidden></label>
     <div class="h" id="upst"></div>
+    <div class="h">Файлы пока передаются без шифрования: не отправляй их в публичных Wi-Fi.</div>
     <div class="card" id="flist"></div>
     <div class="row"><button id="fopen">Открыть папку на ноуте</button></div>
     <div class="h" id="fdir"></div>
@@ -1380,45 +1466,38 @@ nav button.on{color:var(--acc);background:transparent}
 <script>
 const $=s=>document.querySelector(s);
 /*CRYPTO-START*/
-const K256=new Uint32Array([0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2]);
-function sha256(m){
-  const l=m.length,nb=((l+9+63)>>6)<<6,buf=new Uint8Array(nb);buf.set(m);buf[l]=0x80;
-  const dv=new DataView(buf.buffer);dv.setUint32(nb-4,(l*8)>>>0);dv.setUint32(nb-8,Math.floor(l/0x20000000));
-  let h0=0x6a09e667,h1=0xbb67ae85,h2=0x3c6ef372,h3=0xa54ff53a,h4=0x510e527f,h5=0x9b05688c,h6=0x1f83d9ab,h7=0x5be0cd19;
-  const w=new Uint32Array(64);
-  for(let o=0;o<nb;o+=64){
-    for(let i=0;i<16;i++)w[i]=dv.getUint32(o+i*4);
-    for(let i=16;i<64;i++){
-      const x=w[i-15],y=w[i-2];
-      const s0=((x>>>7)|(x<<25))^((x>>>18)|(x<<14))^(x>>>3);
-      const s1=((y>>>17)|(y<<15))^((y>>>19)|(y<<13))^(y>>>10);
-      w[i]=(w[i-16]+s0+w[i-7]+s1)|0;
-    }
-    let a=h0,b=h1,c=h2,d=h3,e=h4,f=h5,g=h6,h=h7;
-    for(let i=0;i<64;i++){
-      const S1=((e>>>6)|(e<<26))^((e>>>11)|(e<<21))^((e>>>25)|(e<<7));
-      const t1=(h+S1+((e&f)^(~e&g))+K256[i]+w[i])|0;
-      const S0=((a>>>2)|(a<<30))^((a>>>13)|(a<<19))^((a>>>22)|(a<<10));
-      const t2=(S0+((a&b)^(a&c)^(b&c)))|0;
-      h=g;g=f;f=e;e=(d+t1)|0;d=c;c=b;b=a;a=(t1+t2)|0;
-    }
-    h0=(h0+a)|0;h1=(h1+b)|0;h2=(h2+c)|0;h3=(h3+d)|0;h4=(h4+e)|0;h5=(h5+f)|0;h6=(h6+g)|0;h7=(h7+h)|0;
+"use strict";var NB=(()=>{var lt=Object.defineProperty;var re=Object.getOwnPropertyDescriptor;var oe=Object.getOwnPropertyNames;var se=Object.prototype.hasOwnProperty;var ie=(e,t,n)=>t in e?lt(e,t,{enumerable:!0,configurable:!0,writable:!0,value:n}):e[t]=n;var fe=(e,t)=>{for(var n in t)lt(e,n,{get:t[n],enumerable:!0})},ce=(e,t,n,r)=>{if(t&&typeof t=="object"||typeof t=="function")for(let o of oe(t))!se.call(e,o)&&o!==n&&lt(e,o,{get:()=>t[o],enumerable:!(r=re(t,o))||r.enumerable});return e};var he=e=>ce(lt({},"__esModule",{value:!0}),e);var p=(e,t,n)=>ie(e,typeof t!="symbol"?t+"":t,n);var _e={};fe(_e,{bytesToHex:()=>Rt,chacha20poly1305:()=>ne,hexToBytes:()=>jt,hkdf:()=>Gt,hmac:()=>ht,sha256:()=>Nt});var ae=e=>e/2**32|0,ue=e=>e>>>0;function St(e,t,n,r){let o=ae(n),s=ue(n);e.setUint32(t,r?s:o,r),e.setUint32(t+4,r?o:s,r)}function Ot(e){return e instanceof Uint8Array||ArrayBuffer.isView(e)&&e.constructor.name==="Uint8Array"&&"BYTES_PER_ELEMENT"in e&&e.BYTES_PER_ELEMENT===1}var mt=e=>e?`"${e}" `:"";function ft(e,t=""){if(typeof e!="number")throw new TypeError(mt(t)+"expected number, got "+typeof e);if(!Number.isSafeInteger(e)||e<0)throw new RangeError(mt(t)+"expected integer >= 0, got "+e);return e}function X(e,t,n=""){if(Ot(e)&&(t===void 0||e.length===t))return e;t!==void 0&&ft(t,"length");let r=Ot(e),o=t!==void 0?` of length ${t}`:"",s=r?`length=${e.length}`:`type=${typeof e}`,f=mt(n)+"expected Uint8Array"+o+", got "+s;throw r?new RangeError(f):new TypeError(f)}function ct(e){if(typeof e!="function"||typeof e.create!="function")throw new TypeError("expected hash wrapped by utils.createHasher");if(ft(e.outputLen),ft(e.blockLen),e.outputLen<1||e.blockLen<1)throw new Error("hash blockLen / outputLen must be >= 1")}var de=(e,t)=>{if(e===null||typeof e!="object"||Array.isArray(e))throw new TypeError((t==="object"?"":`"${t}" `)+"expected object, got type="+typeof e)},Ct=(e,t)=>{de(e,t);let n=Object.getPrototypeOf(e);if(n!==Object.prototype&&n!==null)throw new TypeError(`"${t}" expected plain object`);if(Object.hasOwn(e,"__proto__"))throw new TypeError(`"${t}.__proto__" is not allowed`)};function st(e,t=!0){if(e.destroyed)throw new Error("hash was destroyed");if(t&&e.finished)throw new Error("digest() was already called")}function pt(e,t){X(e,void 0,"output");let n=t.outputLen;if(!(e.length>=n))throw new RangeError('"output" expected length >= '+n)}function K(...e){for(let t=0;t<e.length;t++)e[t].fill(0)}function bt(e){return new DataView(e.buffer,e.byteOffset,e.byteLength)}function G(e,t){return e<<32-t|e>>>t}var kt=typeof Uint8Array.from([]).toHex=="function"&&typeof Uint8Array.fromHex=="function",xe=Array.from({length:256},(e,t)=>t.toString(16).padStart(2,"0"));function Rt(e){if(X(e),kt)return e.toHex();let t="";for(let n=0;n<e.length;n++)t+=xe[e[n]];return t}function _t(e){return e>=48&&e<=57?e-48:e>=65&&e<=70?e-55:e>=97&&e<=102?e-87:void 0}function jt(e){if(typeof e!="string")throw new TypeError("hex string expected, got "+typeof e);if(kt)try{return Uint8Array.fromHex(e)}catch(o){throw o instanceof SyntaxError?new RangeError(o.message):o}let t=e.length,n=t/2;if(t%2)throw new RangeError("hex string expected, got unpadded hex of length "+t);let r=new Uint8Array(n);for(let o=0,s=0;o<n;o++,s+=2){let f=_t(e.charCodeAt(s)),i=_t(e.charCodeAt(s+1));if(f===void 0||i===void 0){let c=e[s]+e[s+1];throw new RangeError('hex string expected, got non-hex character "'+c+'" at index '+s)}r[o]=f*16+i}return r}function le(e,t,n="opts"){return Ct(e,"defaults"),t!==void 0&&Ct(t,n),Object.assign(Object.create(null),e,t)}function Ft(e,t={}){if(typeof e!="function")throw new TypeError('"hashCons" expected function, got type='+typeof e);t=le({},t,"info");let n=(o,s)=>e(s).update(o).digest(),r=e(void 0);return n.outputLen=r.outputLen,n.blockLen=r.blockLen,n.canXOF=r.canXOF,n.create=o=>e(o),Object.assign(n,t),Object.freeze(n)}var It=e=>({oid:Uint8Array.from([6,9,96,134,72,1,101,3,4,2,e])});function Mt(e,t,n){return e&t^~e&n}function Dt(e,t,n){return e&t^e&n^t&n}var yt=class{constructor(t,n,r,o){p(this,"blockLen");p(this,"outputLen");p(this,"canXOF",!1);p(this,"padOffset");p(this,"isLE");p(this,"buffer");p(this,"view");p(this,"finished",!1);p(this,"length",0);p(this,"pos",0);p(this,"destroyed",!1);this.blockLen=t,this.outputLen=n,this.padOffset=r,this.isLE=o,this.buffer=new Uint8Array(t),this.view=bt(this.buffer)}update(t){st(this),X(t);let{view:n,buffer:r,blockLen:o}=this,s=t.length,f=!1;for(let i=0;i<s;){let c=Math.min(o-this.pos,s-i);if(c===o){let h=bt(t);for(;o<=s-i;i+=o)this.process(h,i);f=!0;continue}r.set(i===0&&c===s?t:t.subarray(i,i+c),this.pos),this.pos+=c,i+=c,this.pos===o&&(this.process(n,0),this.pos=0,f=!0)}return this.length+=t.length,f&&this.roundClean(),this}digestInto(t){st(this),pt(t,this),this.finished=!0;let{buffer:n,view:r,blockLen:o,isLE:s}=this,{pos:f}=this;n[f++]=128,n.fill(0,f),this.padOffset>o-f&&(this.process(r,0),n.fill(0)),St(r,o-8,this.length*8,s),this.process(r,0),this.roundClean();let i=t===n?r:bt(t),c=this.outputLen,h=c/4,a=this.get();if(c%4||h>a.length)throw new Error("invalid outputLen");for(let u=0;u<h;u++)i.setUint32(4*u,a[u],s)}digest(){let{buffer:t,outputLen:n}=this;this.digestInto(t);let r=t.slice(0,n);return this.destroy(),r}_cloneIntoMeta(t){let{buffer:n,length:r,finished:o,destroyed:s,pos:f}=this;return t.destroyed=s,t.finished=o,t.length=r,t.pos=f,f&&t.buffer.set(n),t}clone(){return this._cloneInto()}},$t=Uint32Array.from([1779033703,3144134277,1013904242,2773480762,1359893119,2600822924,528734635,1541459225]);var pe=Uint32Array.from([1116352408,1899447441,3049323471,3921009573,961987163,1508970993,2453635748,2870763221,3624381080,310598401,607225278,1426881987,1925078388,2162078206,2614888103,3248222580,3835390401,4022224774,264347078,604807628,770255983,1249150122,1555081692,1996064986,2554220882,2821834349,2952996808,3210313671,3336571891,3584528711,113926993,338241895,666307205,773529912,1294757372,1396182291,1695183700,1986661051,2177026350,2456956037,2730485921,2820302411,3259730800,3345764771,3516065817,3600352804,4094571909,275423344,430227734,506948616,659060556,883997877,958139571,1322822218,1537002063,1747873779,1955562222,2024104815,2227730452,2361852424,2428436474,2756734187,3204031479,3329325298]),q=new Uint32Array(64),Et=class extends yt{constructor(n,r){super(64,n,8,!1);p(this,"A",0);p(this,"B",0);p(this,"C",0);p(this,"D",0);p(this,"E",0);p(this,"F",0);p(this,"G",0);p(this,"H",0);this.A=r[0]|0,this.B=r[1]|0,this.C=r[2]|0,this.D=r[3]|0,this.E=r[4]|0,this.F=r[5]|0,this.G=r[6]|0,this.H=r[7]|0}get(){let{A:n,B:r,C:o,D:s,E:f,F:i,G:c,H:h}=this;return[n,r,o,s,f,i,c,h]}set(n,r,o,s,f,i,c,h){this.A=n|0,this.B=r|0,this.C=o|0,this.D=s|0,this.E=f|0,this.F=i|0,this.G=c|0,this.H=h|0}_cloneInto(n){return(n||(n=new this.constructor)).set(...this.get()),this._cloneIntoMeta(n)}process(n,r){for(let x=0;x<16;x++,r+=4)q[x]=n.getUint32(r,!1);for(let x=16;x<64;x++){let g=q[x-15],l=q[x-2],w=G(g,7)^G(g,18)^g>>>3,b=G(l,17)^G(l,19)^l>>>10;q[x]=b+q[x-7]+w+q[x-16]|0}let{A:o,B:s,C:f,D:i,E:c,F:h,G:a,H:u}=this;for(let x=0;x<64;x++){let g=G(c,6)^G(c,11)^G(c,25),l=u+g+Mt(c,h,a)+pe[x]+q[x]|0,b=(G(o,2)^G(o,13)^G(o,22))+Dt(o,s,f)|0;u=a,a=h,h=c,c=i+l|0,i=f,f=s,s=o,o=l+b|0}o=o+this.A|0,s=s+this.B|0,f=f+this.C|0,i=i+this.D|0,c=c+this.E|0,h=h+this.F|0,a=a+this.G|0,u=u+this.H|0,this.set(o,s,f,i,c,h,a,u)}roundClean(){K(q)}destroy(){this.destroyed=!0,this.set(0,0,0,0,0,0,0,0),K(this.buffer)}},At=class extends Et{constructor(){super(32,$t)}};var Nt=Ft(()=>new At,It(1));var gt=class{constructor(t,n){p(this,"oHash");p(this,"iHash");p(this,"blockLen");p(this,"outputLen");p(this,"canXOF",!1);p(this,"finished",!1);p(this,"destroyed",!1);if(ct(t),X(n,void 0,"key"),this.iHash=t.create(),typeof this.iHash.update!="function")throw new Error("expected Hash instance");this.blockLen=this.iHash.blockLen,this.outputLen=this.iHash.outputLen;let r=this.blockLen,o=new Uint8Array(r);o.set(n.length>r?t.create().update(n).digest():n);for(let s=0;s<o.length;s++)o[s]^=54;this.iHash.update(o),this.oHash=t.create();for(let s=0;s<o.length;s++)o[s]^=106;this.oHash.update(o),K(o)}update(t){return st(this),this.iHash.update(t),this}digestInto(t){st(this),pt(t,this),this.finished=!0;let n=t.subarray(0,this.outputLen);this.iHash.digestInto(n),this.oHash.update(n),this.oHash.digestInto(n),this.destroy()}digest(){let t=new Uint8Array(this.oHash.outputLen);return this.digestInto(t),t}_cloneInto(t){t||(t=Object.create(Object.getPrototypeOf(this),{}));let{oHash:n,iHash:r,finished:o,destroyed:s,blockLen:f,outputLen:i,canXOF:c}=this;return t=t,t.finished=o,t.destroyed=s,t.blockLen=f,t.outputLen=i,t.canXOF=c,t.oHash=n._cloneInto(t.oHash),t.iHash=r._cloneInto(t.iHash),t}clone(){return this._cloneInto()}destroy(){this.destroyed=!0,this.oHash.destroy(),this.iHash.destroy()}},ht=(()=>{let e=((t,n,r)=>new gt(t,n).update(r).digest());return e.create=(t,n)=>new gt(t,n),e})();var at=Uint8Array.of(0),be=Uint8Array.of();function ye(e,t,n,r=32,o){ct(e),ft(r,"length"),X(t,void 0,"prk");let s=e.outputLen;if(t.length<s)throw new Error('"prk" must be at least HashLen octets');if(r>255*s)throw new Error("Length must be <= 255*HashLen");let f=Math.ceil(r/s);if(n===void 0?n=be:X(n,void 0,"info"),!f)return o&&K(t),new Uint8Array;let i=o&&f===1?t:new Uint8Array(f*s),{iHash:c,oHash:h}=ht.create(e,t),a=o?t:new Uint8Array(s),u=f>1?(o==null?void 0:o.iHash)||e.create():void 0;for(let g=0;g<f-1;g++){at[0]=g+1;let l=c._cloneInto(u);g&&l.update(a),l.update(n).update(at).digestInto(a),h._cloneInto(u).update(a).digestInto(a),i.set(a,s*g)}if(at[0]=f,f>1&&c.update(a),c.update(n).update(at).digestInto(a),h.update(a).digestInto(a),i.set(a,s*(f-1)),c.destroy(),h.destroy(),u==null||u.destroy(),a!==i&&K(a),K(at),r===i.length)return i;let x=i.slice(0,r);return K(i),x}var Gt=(e,t,n,r,o)=>{ct(e),n===void 0&&(n=new Uint8Array(e.outputLen));let s=ht.create(e,n).update(t);return ye(e,s.digest(),r,o,s)};function Ht(e){return e instanceof Uint8Array||ArrayBuffer.isView(e)&&e.constructor.name==="Uint8Array"&&"BYTES_PER_ELEMENT"in e&&e.BYTES_PER_ELEMENT===1}var wt=e=>e?`"${e}" `:"";function Lt(e,t=""){if(typeof e!="boolean")throw new TypeError(wt(t)+"expected boolean, got type="+typeof e);return e}function Z(e,t=""){if(typeof e!="number")throw new TypeError(wt(t)+"expected number, got "+typeof e);if(!Number.isSafeInteger(e)||e<0)throw new RangeError(wt(t)+"expected integer >= 0, got "+e);return e}function j(e,t,n=""){if(Ht(e)&&(t===void 0||e.length===t))return e;t!==void 0&&Z(t,"length");let r=Ht(e),o=t!==void 0?` of length ${t}`:"",s=r?`length=${e.length}`:`type=${typeof e}`,f=wt(n)+"expected Uint8Array"+o+", got "+s;throw r?new RangeError(f):new TypeError(f)}var Pt=(e,t)=>{if(e===null||typeof e!="object"||Array.isArray(e))throw new TypeError(t==="object"?"expected valid options object":`"${t}" expected object, got type=${typeof e}`)};function Ut(e,t=!0){if(e.destroyed)throw new Error("hash was destroyed");if(t&&e.finished)throw new Error("digest() was already called")}function Kt(e,t){j(e,void 0,"output");let n=t.outputLen;if(!(e.length>=n))throw new RangeError('"output" expected length >= '+n)}function z(e){return new Uint32Array(e.buffer,e.byteOffset,Math.floor(e.byteLength/4))}function P(...e){for(let t=0;t<e.length;t++)e[t].fill(0)}function ge(e){return new DataView(e.buffer,e.byteOffset,e.byteLength)}var J=new Uint8Array(new Uint32Array([287454020]).buffer)[0]===68;function we(e){return e<<24&4278190080|e<<8&16711680|e>>>8&65280|e>>>24&255}function Le(e){for(let t=0;t<e.length;t++)e[t]=we(e[t]);return e}var Y=J?e=>e:Le;function me(e,t){return!e.byteLength||!t.byteLength?!1:e.buffer===t.buffer&&e.byteOffset<t.byteOffset+t.byteLength&&t.byteOffset<e.byteOffset+e.byteLength}function zt(e,t){if(me(e,t)&&e.byteOffset<t.byteOffset)throw new Error("complex overlap of input and output is not supported")}function Wt(e,t){return Pt(e,"defaults"),Pt(t,"opts"),Object.assign(e,t)}function vt(e,t){if(e=j(e),t=j(t),e.length!==t.length)return!1;let n=0;for(let r=0;r<e.length;r++)n|=e[r]^t[r];return n===0}function Xt(e,t,n){let r=t,o=n||(()=>[]),s=(i,c)=>r(c,...o(i)).update(i).digest(),f=r(new Uint8Array(e),...o(new Uint8Array(0)));return s.outputLen=f.outputLen,s.blockLen=f.blockLen,s.create=(i,...c)=>r(i,...c),s}var Yt=(e,t)=>{function n(r,...o){if(j(r,void 0,"key"),e.nonceLength!==void 0){let u=o[0];j(u,e.varSizeNonce?void 0:e.nonceLength,"nonce")}let s=e.tagLength,f=e.nonceLength!==void 0?1:0;if(!e.withAAD){for(let u=f;u<o.length;u++)if(Ht(o[u]))throw new Error("AAD not supported")}e.withAAD&&o[f]!==void 0&&j(o[f],void 0,"AAD");let i=t(r,...o),c=(u,x)=>{if(x!==void 0){if(u!==2)throw new Error("cipher output not supported");j(x,void 0,"output")}},h=!1;return{encrypt(u,x){if(h)throw new Error("cannot encrypt() twice with same key + nonce");return h=!0,j(u,void 0,"data"),c(i.encrypt.length,x),i.encrypt(u,x)},decrypt(u,x){if(j(u,void 0,"data"),s&&u.length<s)throw new Error('"ciphertext" expected length >= tagLength='+s);return c(i.decrypt.length,x),i.decrypt(u,x)}}}return Object.assign(n,e),n};function ut(e,t,n=!0){if(t===void 0)return new Uint8Array(e);if(j(t,e,"output"),n&&!dt(t))throw new Error("invalid output, must be aligned");return t}function qt(e,t,n){Z(e),Z(t),Lt(n);let r=new Uint8Array(16),o=ge(r);return o.setBigUint64(0,BigInt(t),n),o.setBigUint64(8,BigInt(e),n),r}function dt(e){return e.byteOffset%4===0}function it(e){return Uint8Array.from(j(e))}var Vt=e=>Uint8Array.from(e.split(""),t=>t.charCodeAt(0)),Ee=Y(z(Vt("expand 16-byte k"))),Ae=Y(z(Vt("expand 32-byte k")));function y(e,t){return e<<t|e>>>32-t}var xt=64,He=16,Bt=2**32-1,Jt=Uint32Array.of();function Ue(e,t,n,r,o,s,f,i){let c=o.length,h=new Uint8Array(xt),a=z(h),u=J&&dt(o)&&dt(s),x=u?z(o):Jt,g=u?z(s):Jt;if(!J){for(let l=0;l<c;f++){if(e(t,n,r,a,f,i),Y(a),f>=Bt)throw new Error("arx: counter overflow");let w=Math.min(xt,c-l);for(let b=0,L;b<w;b++)L=l+b,s[L]=o[L]^h[b];l+=w}return}for(let l=0;l<c;f++){if(e(t,n,r,a,f,i),f>=Bt)throw new Error("arx: counter overflow");let w=Math.min(xt,c-l);if(u&&w===xt){let b=l/4;if(l%4!==0)throw new Error("arx: invalid block position");for(let L=0,I;L<He;L++)I=b+L,g[I]=x[I]^a[L];l+=xt;continue}for(let b=0,L;b<w;b++)L=l+b,s[L]=o[L]^h[b];l+=w}}function Zt(e,t){let{allowShortKeys:n,extendNonceFn:r,counterLength:o,counterRight:s,rounds:f}=Wt({allowShortKeys:!1,counterLength:8,counterRight:!1,rounds:20},t);if(typeof e!="function")throw new Error("core must be a function");return Z(o),Z(f),Lt(s),Lt(n),(i,c,h,a,u=0)=>{j(i,void 0,"key"),j(c,void 0,"nonce"),j(h,void 0,"data");let x=h.length,g=a!==void 0;if(a=ut(x,a,!1),g&&zt(h,a),Z(u),u<0||u>=Bt)throw new Error("arx: counter overflow");let l=[],w=i.length,b,L;if(w===32)l.push(b=it(i)),L=Ae;else if(w===16&&n)b=new Uint8Array(32),b.set(i),b.set(i,16),L=Ee,l.push(b);else throw j(i,32,"arx key"),new Error("invalid key size");(!J||!dt(c))&&l.push(c=it(c));let I=z(b);if(r){if(c.length!==24)throw new Error("arx: extended nonce must be 24 bytes");let N=c.subarray(0,16);if(J)r(L,I,z(N),I);else{let F=Y(Uint32Array.from(L));r(F,I,z(N),I),P(F),Y(I)}c=c.subarray(16)}else J||Y(I);let W=16-o;if(W!==c.length)throw new Error(`arx: nonce must be ${W} or 16 bytes`);if(W!==12){let N=new Uint8Array(12);N.set(c,s?0:12-c.length),c=N,l.push(c)}let V=Y(z(c));try{return Ue(e,L,I,V,h,a,u,f),a}finally{P(...l)}}}function M(e,t){return e[t++]&255|(e[t++]&255)<<8}var Tt=class{constructor(t){p(this,"blockLen",16);p(this,"outputLen",16);p(this,"buffer",new Uint8Array(16));p(this,"r",new Uint16Array(10));p(this,"h",new Uint16Array(10));p(this,"pad",new Uint16Array(8));p(this,"pos",0);p(this,"finished",!1);p(this,"destroyed",!1);t=it(j(t,32,"key"));let n=M(t,0),r=M(t,2),o=M(t,4),s=M(t,6),f=M(t,8),i=M(t,10),c=M(t,12),h=M(t,14);this.r[0]=n&8191,this.r[1]=(n>>>13|r<<3)&8191,this.r[2]=(r>>>10|o<<6)&7939,this.r[3]=(o>>>7|s<<9)&8191,this.r[4]=(s>>>4|f<<12)&255,this.r[5]=f>>>1&8190,this.r[6]=(f>>>14|i<<2)&8191,this.r[7]=(i>>>11|c<<5)&8065,this.r[8]=(c>>>8|h<<8)&8191,this.r[9]=h>>>5&127;for(let a=0;a<8;a++)this.pad[a]=M(t,16+2*a)}process(t,n,r=!1){let o=r?0:2048,{h:s,r:f}=this,i=f[0],c=f[1],h=f[2],a=f[3],u=f[4],x=f[5],g=f[6],l=f[7],w=f[8],b=f[9],L=M(t,n+0),I=M(t,n+2),W=M(t,n+4),V=M(t,n+6),N=M(t,n+8),F=M(t,n+10),D=M(t,n+12),$=M(t,n+14),m=s[0]+(L&8191),E=s[1]+((L>>>13|I<<3)&8191),A=s[2]+((I>>>10|W<<6)&8191),H=s[3]+((W>>>7|V<<9)&8191),U=s[4]+((V>>>4|N<<12)&8191),B=s[5]+(N>>>1&8191),T=s[6]+((N>>>14|F<<2)&8191),S=s[7]+((F>>>11|D<<5)&8191),O=s[8]+((D>>>8|$<<8)&8191),C=s[9]+($>>>5|o),d=0,k=d+m*i+E*(5*b)+A*(5*w)+H*(5*l)+U*(5*g);d=k>>>13,k&=8191,k+=B*(5*x)+T*(5*u)+S*(5*a)+O*(5*h)+C*(5*c),d+=k>>>13,k&=8191;let R=d+m*c+E*i+A*(5*b)+H*(5*w)+U*(5*l);d=R>>>13,R&=8191,R+=B*(5*g)+T*(5*x)+S*(5*u)+O*(5*a)+C*(5*h),d+=R>>>13,R&=8191;let _=d+m*h+E*c+A*i+H*(5*b)+U*(5*w);d=_>>>13,_&=8191,_+=B*(5*l)+T*(5*g)+S*(5*x)+O*(5*u)+C*(5*a),d+=_>>>13,_&=8191;let v=d+m*a+E*h+A*c+H*i+U*(5*b);d=v>>>13,v&=8191,v+=B*(5*w)+T*(5*l)+S*(5*g)+O*(5*x)+C*(5*u),d+=v>>>13,v&=8191;let Q=d+m*u+E*a+A*h+H*c+U*i;d=Q>>>13,Q&=8191,Q+=B*(5*b)+T*(5*w)+S*(5*l)+O*(5*g)+C*(5*x),d+=Q>>>13,Q&=8191;let tt=d+m*x+E*u+A*a+H*h+U*c;d=tt>>>13,tt&=8191,tt+=B*i+T*(5*b)+S*(5*w)+O*(5*l)+C*(5*g),d+=tt>>>13,tt&=8191;let et=d+m*g+E*x+A*u+H*a+U*h;d=et>>>13,et&=8191,et+=B*c+T*i+S*(5*b)+O*(5*w)+C*(5*l),d+=et>>>13,et&=8191;let nt=d+m*l+E*g+A*x+H*u+U*a;d=nt>>>13,nt&=8191,nt+=B*h+T*c+S*i+O*(5*b)+C*(5*w),d+=nt>>>13,nt&=8191;let rt=d+m*w+E*l+A*g+H*x+U*u;d=rt>>>13,rt&=8191,rt+=B*a+T*h+S*c+O*i+C*(5*b),d+=rt>>>13,rt&=8191;let ot=d+m*b+E*w+A*l+H*g+U*x;d=ot>>>13,ot&=8191,ot+=B*u+T*a+S*h+O*c+C*i,d+=ot>>>13,ot&=8191,d=(d<<2)+d|0,d=d+k|0,k=d&8191,d=d>>>13,R+=d,s[0]=k,s[1]=R,s[2]=_,s[3]=v,s[4]=Q,s[5]=tt,s[6]=et,s[7]=nt,s[8]=rt,s[9]=ot}finalize(){let{h:t,pad:n}=this,r=new Uint16Array(10),o=t[1]>>>13;t[1]&=8191;for(let i=2;i<10;i++)t[i]+=o,o=t[i]>>>13,t[i]&=8191;t[0]+=o*5,o=t[0]>>>13,t[0]&=8191,t[1]+=o,o=t[1]>>>13,t[1]&=8191,t[2]+=o,r[0]=t[0]+5,o=r[0]>>>13,r[0]&=8191;for(let i=1;i<10;i++)r[i]=t[i]+o,o=r[i]>>>13,r[i]&=8191;r[9]-=8192;let s=(o^1)-1;for(let i=0;i<10;i++)r[i]&=s;s=~s;for(let i=0;i<10;i++)t[i]=t[i]&s|r[i];t[0]=(t[0]|t[1]<<13)&65535,t[1]=(t[1]>>>3|t[2]<<10)&65535,t[2]=(t[2]>>>6|t[3]<<7)&65535,t[3]=(t[3]>>>9|t[4]<<4)&65535,t[4]=(t[4]>>>12|t[5]<<1|t[6]<<14)&65535,t[5]=(t[6]>>>2|t[7]<<11)&65535,t[6]=(t[7]>>>5|t[8]<<8)&65535,t[7]=(t[8]>>>8|t[9]<<5)&65535;let f=t[0]+n[0];t[0]=f&65535;for(let i=1;i<8;i++)f=(t[i]+n[i]|0)+(f>>>16)|0,t[i]=f&65535;P(r)}update(t){Ut(this),j(t),t=it(t);let{buffer:n,blockLen:r}=this,o=t.length;for(let s=0;s<o;){let f=Math.min(r-this.pos,o-s);if(f===r){for(;r<=o-s;s+=r)this.process(t,s);continue}n.set(t.subarray(s,s+f),this.pos),this.pos+=f,s+=f,this.pos===r&&(this.process(n,0,!1),this.pos=0)}return this}destroy(){this.destroyed=!0,P(this.h,this.r,this.buffer,this.pad)}digestInto(t){Ut(this),Kt(t,this),this.finished=!0;let{buffer:n,h:r}=this,{pos:o}=this;if(o){for(n[o++]=1;o<16;o++)n[o]=0;this.process(n,0,!0)}this.finalize();let s=0;for(let f=0;f<8;f++)t[s++]=r[f]>>>0,t[s++]=r[f]>>>8}digest(){let{buffer:t,outputLen:n}=this;this.digestInto(t);let r=t.slice(0,n);return this.destroy(),r}},Qt=Xt(32,e=>new Tt(e));function Be(e,t,n,r,o,s=20){let f=e[0],i=e[1],c=e[2],h=e[3],a=t[0],u=t[1],x=t[2],g=t[3],l=t[4],w=t[5],b=t[6],L=t[7],I=o,W=n[0],V=n[1],N=n[2],F=f,D=i,$=c,m=h,E=a,A=u,H=x,U=g,B=l,T=w,S=b,O=L,C=I,d=W,k=V,R=N;for(let v=0;v<s;v+=2)F=F+E|0,C=y(C^F,16),B=B+C|0,E=y(E^B,12),F=F+E|0,C=y(C^F,8),B=B+C|0,E=y(E^B,7),D=D+A|0,d=y(d^D,16),T=T+d|0,A=y(A^T,12),D=D+A|0,d=y(d^D,8),T=T+d|0,A=y(A^T,7),$=$+H|0,k=y(k^$,16),S=S+k|0,H=y(H^S,12),$=$+H|0,k=y(k^$,8),S=S+k|0,H=y(H^S,7),m=m+U|0,R=y(R^m,16),O=O+R|0,U=y(U^O,12),m=m+U|0,R=y(R^m,8),O=O+R|0,U=y(U^O,7),F=F+A|0,R=y(R^F,16),S=S+R|0,A=y(A^S,12),F=F+A|0,R=y(R^F,8),S=S+R|0,A=y(A^S,7),D=D+H|0,C=y(C^D,16),O=O+C|0,H=y(H^O,12),D=D+H|0,C=y(C^D,8),O=O+C|0,H=y(H^O,7),$=$+U|0,d=y(d^$,16),B=B+d|0,U=y(U^B,12),$=$+U|0,d=y(d^$,8),B=B+d|0,U=y(U^B,7),m=m+E|0,k=y(k^m,16),T=T+k|0,E=y(E^T,12),m=m+E|0,k=y(k^m,8),T=T+k|0,E=y(E^T,7);let _=0;r[_++]=f+F|0,r[_++]=i+D|0,r[_++]=c+$|0,r[_++]=h+m|0,r[_++]=a+E|0,r[_++]=u+A|0,r[_++]=x+H|0,r[_++]=g+U|0,r[_++]=l+B|0,r[_++]=w+T|0,r[_++]=b+S|0,r[_++]=L+O|0,r[_++]=I+C|0,r[_++]=W+d|0,r[_++]=V+k|0,r[_++]=N+R|0}var Te=Zt(Be,{counterRight:!1,counterLength:4,allowShortKeys:!1});var Se=new Uint8Array(16),te=(e,t)=>{e.update(t);let n=t.length%16;n&&e.update(Se.subarray(n))},Oe=new Uint8Array(32);function ee(e,t,n,r,o){o!==void 0&&j(o,void 0,"AAD");let s=e(t,n,Oe),f=qt(r.length,o?o.length:0,!0),i=Qt.create(s);o&&te(i,o),te(i,r),i.update(f);let c=i.digest();return P(s,f),c}var Ce=e=>(t,n,r)=>({encrypt(s,f){let i=s.length;f=ut(i+16,f,!1),f.set(s);let c=f.subarray(0,-16);e(t,n,c,c,1);let h=ee(e,t,n,c,r);return f.set(h,i),P(h),f},decrypt(s,f){f=ut(s.length-16,f,!1);let i=s.subarray(0,-16),c=s.subarray(-16),h=ee(e,t,n,i,r);if(!vt(c,h))throw P(h),new Error("invalid tag");return f.set(s.subarray(0,-16)),e(t,n,f,f,1),P(h),f}}),ne=Yt({blockSize:64,nonceLength:12,tagLength:16,withAAD:!0},Ce(Te));return he(_e);})();
+const enc=new TextEncoder(),dec=new TextDecoder();
+const hex=u=>NB.bytesToHex(u);
+const unhex=h=>NB.hexToBytes(h);
+const sha256=m=>NB.sha256(m);
+const hmacHex=(kh,s)=>hex(NB.hmac(NB.sha256,unhex(kh),enc.encode(s)));
+const rand=n=>hex(crypto.getRandomValues(new Uint8Array(n)));
+const B64='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+function b64e(u){
+  const out=[];let i=0;
+  for(;i+2<u.length;i+=3){const n=(u[i]<<16)|(u[i+1]<<8)|u[i+2];out.push(B64[n>>18]+B64[(n>>12)&63]+B64[(n>>6)&63]+B64[n&63])}
+  if(i<u.length){const two=i+1<u.length,n=(u[i]<<16)|((two?u[i+1]:0)<<8);out.push(B64[n>>18]+B64[(n>>12)&63]+(two?B64[(n>>6)&63]:'=')+'=')}
+  return out.join('');
+}
+const B64L=(()=>{const t=new Uint8Array(128);for(let i=0;i<64;i++)t[B64.charCodeAt(i)]=i;return t})();
+function b64d(s){
+  s=s.replace(/[^A-Za-z0-9+\/=]/g,'');
+  const pad=s.endsWith('==')?2:s.endsWith('=')?1:0,out=new Uint8Array(s.length/4*3-pad);let o=0;
+  for(let i=0;i<s.length;i+=4){
+    const n=(B64L[s.charCodeAt(i)]<<18)|(B64L[s.charCodeAt(i+1)]<<12)|(B64L[s.charCodeAt(i+2)]<<6)|B64L[s.charCodeAt(i+3)];
+    if(o<out.length)out[o++]=n>>16;if(o<out.length)out[o++]=(n>>8)&255;if(o<out.length)out[o++]=n&255;
   }
-  const out=new Uint8Array(32),ov=new DataView(out.buffer);
-  [h0,h1,h2,h3,h4,h5,h6,h7].forEach((v,i)=>ov.setUint32(i*4,v));
   return out;
 }
-function hmac(key,msg){
-  if(key.length>64)key=sha256(key);
-  const ip=new Uint8Array(64+msg.length),op=new Uint8Array(96);
-  for(let i=0;i<64;i++){const k=i<key.length?key[i]:0;ip[i]=k^0x36;op[i]=k^0x5c}
-  ip.set(msg,64);op.set(sha256(ip),64);return sha256(op);
+let _ck=null,_cf='';
+function chan(){
+  if(_cf!==creds.k){
+    const k=unhex(creds.k),salt=enc.encode('dasync-v2');
+    _ck={c2s:NB.hkdf(NB.sha256,k,salt,enc.encode('c2s'),32),s2c:NB.hkdf(NB.sha256,k,salt,enc.encode('s2c'),32)};_cf=creds.k;
+  }
+  return _ck;
 }
-const enc=new TextEncoder();
-const hex=u=>Array.from(u,x=>x.toString(16).padStart(2,'0')).join('');
-const unhex=h=>new Uint8Array(h.match(/../g).map(x=>parseInt(x,16)));
-const hmacHex=(kh,s)=>hex(hmac(unhex(kh),enc.encode(s)));
-const rand=n=>hex(crypto.getRandomValues(new Uint8Array(n)));
 /*CRYPTO-END*/
 let creds=null;try{creds=JSON.parse(localStorage.getItem('dasync')||'null')}catch(e){}
 let skew=0,lastDeny=0;
@@ -1436,13 +1515,21 @@ let S=null,sortBy='cpu',hist=[],curTab='pad',curPane='pad',locked=false,busy=fal
 
 async function api(body){
   if(!creds){forget();throw 0}
-  const str=JSON.stringify(body),bh=hex(sha256(enc.encode(str)));
+  const plain=enc.encode(JSON.stringify(body));
   for(let n=0;n<2;n++){
-    const h=signHeaders('POST','/api',bh);h['Content-Type']='application/json';
-    const r=await fetch('/api',{method:'POST',headers:h,body:str});
+    const ts=Math.floor(Date.now()/1000+skew),nonce=crypto.getRandomValues(new Uint8Array(12));
+    const ct=NB.chacha20poly1305(chan().c2s,nonce,enc.encode('DS2|c2s|POST|/api/v2|'+creds.devid+'|'+ts)).encrypt(plain);
+    const msg=new Uint8Array(12+ct.length);msg.set(nonce);msg.set(ct,12);
+    const r=await fetch('/api/v2',{method:'POST',headers:{'X-Dev':creds.devid,'X-Ts':String(ts),'Content-Type':'text/plain'},body:b64e(msg)});
     syncClock(r);
-    if(r.ok){online(true);return r.json()}
-    const j=await r.json().catch(()=>({}));
+    let j;
+    if((r.headers.get('content-type')||'').includes('text/plain')){
+      try{
+        const buf=b64d(await r.text());
+        j=JSON.parse(dec.decode(NB.chacha20poly1305(chan().s2c,buf.slice(0,12),enc.encode('DS2|s2c|'+creds.devid+'|'+hex(nonce)+'|'+r.status)).decrypt(buf.slice(12))));
+      }catch(e){showPair('Ошибка безопасности','Ответ ноутбука не прошёл проверку. Подключение разорвано.',{btn:true});throw 0}
+    }else j=await r.json().catch(()=>({}));
+    if(r.ok){online(true);return j}
     if(r.status===401){if(j.error==='ts'&&n===0)continue;forget('Ноутбук не узнал это устройство. Подключи его заново.');throw 0}
     if(r.status===429){showPair('Слишком много попыток','Подожди полминуты и обнови страницу.',{btn:true});throw 0}
     if(r.status===403){
@@ -2207,7 +2294,7 @@ canvas{width:100%;height:56px;display:block;margin-top:8px}canvas.big{height:130
         <h3>Основное</h3>
         <div class="set"><div class="t"><b>Принимать команды с телефона</b><span>Выключи, чтобы временно отрезать телефон, например в чужой Wi-Fi</span></div><div class="sw" id="swOn"></div></div>
         <div class="set" id="autoRow"><div class="t"><b>Запускать вместе с Windows</b><span>Значок появится у часов сам</span></div><div class="sw" id="swAuto"></div></div>
-        <div class="set"><div class="t"><b>Защита</b><span>Одноразовый QR, подтверждение на ноуте, подпись каждого запроса, только домашняя сеть</span></div><button class="btn bad" id="forgetAll">Забыть все устройства</button></div>
+        <div class="set"><div class="t"><b>Защита</b><span>Одноразовый QR, подтверждение на ноуте, шифрование команд, текста и экрана (ChaCha20-Poly1305), только домашняя сеть</span></div><button class="btn bad" id="forgetAll">Забыть все устройства</button></div>
         <div class="set"><div class="t"><b>Адрес в домашней сети</b><span id="setUrl">–</span></div></div>
         <div class="set"><div class="t"><b>Папка для файлов</b><span id="setDir">–</span></div><button class="btn" id="openDir">Открыть</button></div>
       </div>

@@ -4,3 +4,4 @@ psutil
 qrcode
 pillow
 pystray
+cryptography

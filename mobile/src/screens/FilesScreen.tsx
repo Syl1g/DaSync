@@ -134,6 +134,7 @@ export default function FilesScreen() {
         ))}
       </Card>
 
+      <Text style={{ color: C.dim, fontSize: 12, textAlign: 'center' }}>Файлы пока передаются без шифрования: не отправляй их в публичных Wi-Fi.</Text>
       <Btn title="Открыть папку на ноутбуке" onPress={() => call({ a: 'open_folder' })} />
       {!!dir && <Text style={{ color: C.dim, fontSize: 12, textAlign: 'center' }}>{dir}</Text>}
     </ScrollView>
